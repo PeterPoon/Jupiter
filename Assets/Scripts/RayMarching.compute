@@ -1,0 +1,339 @@
+#pragma kernel CSMain
+#pragma kernel GetWindForce
+
+RWTexture2D<float4> Result;
+int _ScreenWidth;
+int _ScreenHeight;
+float4x4 _CameraToWorld;
+float4x4 _CameraInverseProjection;
+float3 _CameraPosition;
+
+float _TwistAmount;
+float _CellSize;
+float _Radius;
+
+float3 _ShipPosition;
+float _Time;
+RWStructuredBuffer<float4> _WindForce;
+
+static const float4 backgroundColor = float4(0.0, 0.0, 0.0, 1.0);
+
+float3 smoothstepVec(float3 t)
+{
+    // 6t^5 - 15t^4 + 10t^3
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+float opUnion(float d1, float d2)
+{
+    return min(d1, d2);
+}
+
+float sdSphere(float3 p, float r)
+{
+    return length(p) - r;
+}
+
+float sdShip(float3 p)
+{
+    float4 shipPos = mul(_CameraToWorld, float4(0.0, 0.0, -5.0, 1.0));
+    return length(p - shipPos.xyz) - 0.1;
+}
+
+float sceneSDF(float3 p)
+{
+    float sphere = sdSphere(p, _Radius);
+    float ship = sdShip(p);
+    return opUnion(sphere, ship);
+}
+
+// 高质量哈希函数 (来自 PCG 算法)
+uint3 pcg3d(uint3 v)
+{
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v = v ^ (v >> 16u);
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    return v;
+}
+
+float3 getNormalizedRandomFloat3(float3 position)
+{
+    uint3 hashInput = uint3(
+        asuint(position.x * 1000.0) ^ 2,
+        asuint(position.y * 1000.0) ^ (32 * 7),
+        asuint(position.z * 1000.0) ^ (5 * 13)
+    );
+    uint3 hash = pcg3d(hashInput);
+    
+    // 生成两个均匀分布的随机数
+    float u1 = hash.x / 4294967296.0;
+    float u2 = hash.y / 4294967296.0;
+    
+    // 使用球面坐标生成均匀分布在球面上的点
+    float theta = 2.0 * 3.14159265359 * u1;
+    float phi = acos(2.0 * u2 - 1.0);
+    
+    float3 result;
+    result.x = sin(phi) * cos(theta);
+    result.y = sin(phi) * sin(theta);
+    result.z = cos(phi);
+    
+    return result;
+}
+
+float3 getCellCoords(float3 pos)
+{
+    return floor(pos / _CellSize) * _CellSize;
+}
+
+float perlin3D(float3 p)
+{
+    // 找到包含p的单位立方体
+    float3 p0 = getCellCoords(p); // + float3(_Radius, _Radius, _Radius); // 确保是正数
+    float3 p1 = p0 + float3(_CellSize, _CellSize, _CellSize);
+    
+    // 计算p在立方体内的相对坐标（0~1）
+    float3 f = (p - p0) / _CellSize;
+    float3 u = smoothstepVec(f);
+    
+    float3 v000 = float3(p0.x, p0.y, p0.z);
+    float3 v100 = float3(p1.x, p0.y, p0.z);
+    float3 v010 = float3(p0.x, p1.y, p0.z);
+    float3 v110 = float3(p1.x, p1.y, p0.z);
+    float3 v001 = float3(p0.x, p0.y, p1.z);
+    float3 v101 = float3(p1.x, p0.y, p1.z);
+    float3 v011 = float3(p0.x, p1.y, p1.z);
+    float3 v111 = float3(p1.x, p1.y, p1.z);
+    
+    float3 g000 = getNormalizedRandomFloat3(v000);
+    float3 g100 = getNormalizedRandomFloat3(v100);
+    float3 g010 = getNormalizedRandomFloat3(v010);
+    float3 g110 = getNormalizedRandomFloat3(v110);
+    float3 g001 = getNormalizedRandomFloat3(v001);
+    float3 g101 = getNormalizedRandomFloat3(v101);
+    float3 g011 = getNormalizedRandomFloat3(v011);
+    float3 g111 = getNormalizedRandomFloat3(v111);
+   
+    
+    // 计算顶点到p的向量
+    float3 d000 = normalize(f);
+    float3 d100 = normalize(f - float3(1, 0, 0));
+    float3 d010 = normalize(f - float3(0, 1, 0));
+    float3 d110 = normalize(f - float3(1, 1, 0));
+    float3 d001 = normalize(f - float3(0, 0, 1));
+    float3 d101 = normalize(f - float3(1, 0, 1));
+    float3 d011 = normalize(f - float3(0, 1, 1));
+    float3 d111 = normalize(f - float3(1, 1, 1));
+    
+    // 计算每个顶点的贡献（点积）
+    float n000 = dot(g000, d000);
+    float n100 = dot(g100, d100);
+    float n010 = dot(g010, d010);
+    float n110 = dot(g110, d110);
+    float n001 = dot(g001, d001);
+    float n101 = dot(g101, d101);
+    float n011 = dot(g011, d011);
+    float n111 = dot(g111, d111);
+    
+    // 三线性插值
+    float nx0 = lerp(n000, n100, u.x);
+    float nx1 = lerp(n010, n110, u.x);
+    float nx2 = lerp(n001, n101, u.x);
+    float nx3 = lerp(n011, n111, u.x);
+    
+    float ny0 = lerp(nx0, nx1, u.y);
+    float ny1 = lerp(nx2, nx3, u.y);
+    
+    float nz = lerp(ny0, ny1, u.z);
+    
+    return nz;
+}
+
+float perlin3Dfbm(float3 p, int octaves, float lacunarity, float gain)
+{
+    float value = 0.0;
+    float amplitude = 0.5;
+    float frequency = lacunarity;
+    float maxValue = 0.0;
+    
+    for (int i = 0; i < octaves; i++)
+    {
+        value += amplitude * perlin3D(p * frequency);
+        maxValue += amplitude;
+        frequency *= lacunarity;
+        amplitude *= gain;
+    }
+    
+    return value / maxValue; // 归一化到[-1, 1]
+}
+
+float3 getRadial(float3 p, float radius)
+{
+    return normalize(p) * radius;
+}
+
+float3 getWindDir(float3 p, float radius)
+{
+    float eps = 0.05;
+    float3 axisX;
+    axisX = cross(p, float3(1, 0, 0));
+    if (length(axisX) < 0.01)
+        axisX = cross(p, float3(0, 1, 0));
+    axisX = normalize(axisX);
+    
+    float3 axisY = normalize(cross(p, axisX));
+    float3 axisZ = normalize(p);
+    float3x3 localToWorld = float3x3(
+        axisX.x, axisY.x, axisZ.x,
+        axisX.y, axisY.y, axisZ.y,
+        axisX.z, axisY.z, axisZ.z
+    );
+    
+    float3 x0 = getRadial(p - eps * axisX, radius);
+    float3 x1 = getRadial(p + eps * axisX, radius);
+    float3 y0 = getRadial(p - eps * axisY, radius);
+    float3 y1 = getRadial(p + eps * axisY, radius);
+    float3 gradApprox = float3(
+        perlin3D(x1) - perlin3D(x0),
+        perlin3D(y1) - perlin3D(y0),
+        0
+    ) / (2.0 * eps);
+    float3 windDir = float3(-gradApprox.y, gradApprox.x, 0.0);
+    windDir = mul(localToWorld, windDir);
+    return windDir;
+}
+
+float rayMarch(float3 ro, float3 rd)
+{
+    float t = 0.0;
+    for (int i = 0; i < 32; i++)
+    {
+        float3 p = ro + t * rd;
+        float d = sceneSDF(p);
+        
+        if (d < 0.001)
+            return t;
+        if (t > 100.0)
+            break;
+        
+        t += d;
+    }
+    return -1.0;
+}
+
+float4 transparentMarch(float3 ro, float3 rd)
+{
+    float4 color = float4(0.0, 0.0, 0.0, 0.0);
+    float3 white = float3(0.9, 0.8, 0.8);
+    float3 lightBrown = float3(0.7, 0.5, 0.4);
+    float3 brown = float3(0.5, 0.2, 0.1);
+    
+    float t = 0.0;
+    float stepSize = 0.05;
+    int times = 64;
+    for (int i = 0; i < times; i++)
+    {
+        float3 p = ro + t * rd;
+        float d = sceneSDF(p);
+        
+        float3 radialPos = normalize(p) * _Radius;
+        float noise = perlin3D(radialPos) * 0.5 + 0.5;
+        d += (1.0 - noise) * 0.1 * _Radius;
+        
+        float dShip = sdShip(p);
+        if (dShip < 0)
+        {
+            float4 shipCol = float4(0.3, 0.3, 0.6, 1.0);
+            color.rgb = color.rgb * color.a + shipCol.rgb * (1 - color.a);
+            color.a = 1.0;
+            return shipCol;
+        }
+        
+        if (d < 0)
+        {
+            float3 windDir = getWindDir(p, _Radius);
+            float3 windForce = windDir;
+            
+            float cycle = 1.0;
+            float time = _Time * 1.0;
+            float time0 = time % cycle;
+            float time1 = (time + cycle / 2.0) % cycle;
+            float3 fbmPos = p + windForce * time0 * 0.5;
+            float3 fbmPos1 = p + windForce * time1 * 0.5;
+            float perlinNoise = perlin3Dfbm(fbmPos, 2.0, 2.0, 1.5) * 0.5;
+            float perlinNoise1 = perlin3Dfbm(fbmPos1, 2.0, 2.0, 1.5) * 0.5;
+            float weight = cos((time + cycle / 2.0) * 6.283185 / cycle) * 0.5 + 0.5;
+            float weight1 = cos(time / cycle * 6.283185) * 0.5 + 0.5;
+            noise += weight * perlinNoise + weight1 * perlinNoise1;
+            
+            float depth = _Radius - length(p);
+            float3 opaque = step(noise, 0.3) * brown + step(0.3, noise) * step(noise, 0.6) * lightBrown + step(0.6, noise) * white;
+            opaque = lerp(opaque, brown, smoothstep(0.2 * _Radius, 0.3 * _Radius, depth));
+            
+            float density = 1.0;
+            float stepTrans = exp(-density * stepSize);
+            float3 emission = opaque;
+            float3 stepColor = emission * (1.0 - stepTrans);
+            float transmittance = 1 - color.a;
+            color.rgb += transmittance * stepColor;
+            transmittance *= stepTrans;
+            color.a = 1.0 - transmittance;
+        }
+        
+        t += stepSize;
+    }
+    
+    return color;
+}
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= uint(_ScreenWidth) || id.y >= uint(_ScreenHeight))
+        return;
+    
+    // 计算UV坐标
+    float2 uv = (float2(id.xy) + 0.5) / float2(_ScreenWidth, _ScreenHeight);
+    uv = uv * 2.0 - 1.0;
+    
+    // 生成射线
+    float3 ro = _CameraPosition;
+    float4 clipPos = float4(uv.x, uv.y, 1.0, 1.0);
+    float4 worldPos = mul(_CameraInverseProjection, clipPos);
+    float3 rd = normalize(mul((float3x3) _CameraToWorld, worldPos.xyz));
+    
+    // 执行Ray Marching
+    float t = rayMarch(ro, rd);
+
+    float4 color;
+    if (t >= 0.0)
+    {
+        float3 p = ro + t * rd;
+        color = transparentMarch(p, rd);
+        float3 opaque = color.rgb * color.a + backgroundColor.rgb * (1.0 - color.a);
+        color = float4(opaque, 1.0);
+    }
+    else
+    {
+        color = backgroundColor;
+    }
+    
+    Result[id.xy] = color;
+}
+
+[numthreads(1, 1, 1)]
+void GetWindForce(uint3 id : SV_DispatchThreadID)
+{
+    // 跟噪声uv的运动方向相反，才是风的方向
+    float3 windDir = -getWindDir(_ShipPosition, _Radius);
+    
+    float height = length(_ShipPosition);
+    float heightStrength = 1.0 - smoothstep(0.97 * _Radius, _Radius, height);
+    
+    _WindForce[0] = float4(windDir * heightStrength * 1.0, 0.0);
+}
